@@ -78,6 +78,8 @@ def ev_study_metrics(
         raise ValueError("EV study departure counts and energy shortfalls must be nonnegative")
     arrival_unapplied = data["Trip Unserved Energy (kWh)"]
     low, high = (health_soc_min - end_soc).clip(lower=0), (end_soc - health_soc_max).clip(lower=0)
+    comfort_low = (comfort_soc_min - end_soc).clip(lower=0)
+    comfort_energy_shortfall = comfort_low * end_capacity
     departure_comfort = (comfort_soc_min - soc).clip(lower=0) * departures
     departure_count = int(departures.sum())
     duration = len(raw) * step_hours
@@ -113,6 +115,14 @@ def ev_study_metrics(
         "health_low_soc_fraction_hours_end_state": float(low.sum() * step_hours),
         "health_high_soc_fraction_hours_end_state": float(high.sum() * step_hours),
         "comfort_soc_min_fraction": float(comfort_soc_min),
+        "comfort_below_min_hours_end_state": float(
+            end_soc.lt(comfort_soc_min).sum() * step_hours),
+        "comfort_low_soc_fraction_hours_end_state": float(
+            comfort_low.sum() * step_hours),
+        "comfort_energy_shortfall_kwh_hours_end_state": float(
+            comfort_energy_shortfall.sum() * step_hours),
+        "maximum_comfort_energy_shortfall_kwh_end_state": float(
+            comfort_energy_shortfall.max()),
         "departure_minutes_below_comfort_target_count": int(
             ((soc < comfort_soc_min) & departures.gt(0)).sum()),
         "departure_comfort_shortfall_soc_fraction_sum": float(departure_comfort.sum()),

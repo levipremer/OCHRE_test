@@ -43,7 +43,8 @@ class BidirectionalEV(Equipment):
                 ev_config.capacity_kwh*self.options.initial_soh))
         self._nmc_profile = _power_loss_profile() if self.options.battery_model == "power_loss" else None
         self.battery = BatteryDegradation(ev_config.capacity_kwh, self.options)
-        self.initial_damage = (1-self.options.initial_soh)/self.battery.calibration_fade
+        self.initial_damage = (self.battery.linear_aging_for_loss(1-self.options.initial_soh)
+                               / self.battery.calibration_fade)
         self.ledger = self.next_ledger = RainflowLedger(self.battery, ev_config.initial_soc_fraction)
         self.max_power = ev_config.charger_power_kw
         self.soc = self.next_soc = ev_config.initial_soc_fraction
@@ -78,7 +79,8 @@ class BidirectionalEV(Equipment):
         return self._soh(self.ledger)
 
     def _soh(self, ledger):
-        value = 1-self.battery.calibration_fade*(self.initial_damage+ledger.totals[0])
+        linear_aging = self.battery.calibration_fade*(self.initial_damage+ledger.totals[0])
+        value = 1-self.battery.capacity_loss(linear_aging)
         if value <= 0 or not np.isfinite(value):
             raise RuntimeError("EV physical capacity exhausted; economic EOL alone does not stop operation")
         return float(value)
@@ -117,7 +119,7 @@ class BidirectionalEV(Equipment):
             old_capacity = self.capacity
             demand = (trip.arrival_net_soc_depletion_pp *
                       self.options.soc_depletion_capacity_kwh(old_capacity) / 100
-                      if self.options.battery_model == "power_loss" else trip.energy_kwh)
+                      if self.options.soc_depletion_capacity_kwh(old_capacity) is not None else trip.energy_kwh)
             before = self.soc*old_capacity
             self.soc = self._saturate(self.soc - demand/old_capacity)
             served = before-self.soc*old_capacity
@@ -129,7 +131,7 @@ class BidirectionalEV(Equipment):
             self.departures += 1
             demand = (trip.arrival_net_soc_depletion_pp *
                       self.options.soc_depletion_capacity_kwh(self.capacity) / 100
-                      if self.options.battery_model == "power_loss" else trip.energy_kwh)
+                      if self.options.soc_depletion_capacity_kwh(self.capacity) is not None else trip.energy_kwh)
             self.departure_shortfall += max(demand - self.soc*self.capacity, 0)
         self.next_soc = self.soc
         self.next_ledger = self.ledger
@@ -268,6 +270,8 @@ class BidirectionalEV(Equipment):
         end_capacity = self.ev_config.capacity_kwh*end_soh
         increments = self.next_ledger.totals-self._begin_totals
         price = self.battery.damage_price
+        reference_increment = self.battery.capacity_loss_price*(self._begin_soh-end_soh)
+        cumulative_reference = self.battery.capacity_loss_price*(self.options.initial_soh-end_soh)
         result.update({f"{self.results_name} {key}": value for key, value in {
             "SOC (-)": self.soc, "End SOC (-)": self.next_soc, "Parked": self.in_event,
             "Start SOH (-)": self._begin_soh, "SOH (-)": self.soh, "End SOH (-)": end_soh,
@@ -279,10 +283,10 @@ class BidirectionalEV(Equipment):
             "Damage Increment (-)": increments[0],
             "Rainflow Damage Increment (-)": increments[1],
             "Throughput Damage Increment (-)": increments[2],
-            "Reference Degradation Cost ($)": price*increments[0],
+            "Reference Degradation Cost ($)": reference_increment,
             "Rainflow Degradation Cost ($)": price*increments[1],
             "Throughput Degradation Cost ($)": price*increments[2],
-            "Cumulative Reference Degradation Cost ($)": price*self.next_ledger.totals[0],
+            "Cumulative Reference Degradation Cost ($)": cumulative_reference,
             "Battery Throughput (kWh)": self.next_ledger.throughput_kwh-self._begin_throughput,
             "Fade Energy Loss (kWh)": self._arrival_fade_energy+self._power_fade_energy,
             "Battery Loss (kWh)": self._battery_loss_kwh,
@@ -311,6 +315,7 @@ class BidirectionalEV(Equipment):
         return dict(soc=self.soc, initial_damage=self.initial_damage, ledger=self.ledger.snapshot(),
                     nominal_capacity_kwh=self.ev_config.capacity_kwh,
                     battery_model=self.options.battery_model,
+                    trip_demand_model=self.options.trip_demand_model,
                     standby_vehicle_kw=self.options.standby_vehicle_kw,
                     charge_efficiency=self.options.charge_efficiency,
                     discharge_efficiency=self.options.discharge_efficiency,
@@ -321,7 +326,8 @@ class BidirectionalEV(Equipment):
         return {key: getattr(self.options, key) for key in (
             "calibration_end_of_life_soh", "end_of_life_soh", "reference_cycle_depth",
             "reference_mean_soc", "reference_cycle_count", "rainflow_exponent",
-            "soc_stress_coefficient", "battery_replacement_cost_per_kwh", "battery_residual_value_per_kwh")}
+            "soc_stress_coefficient", "capacity_fade_model", "sei_alpha", "sei_beta",
+            "battery_replacement_cost_per_kwh", "battery_residual_value_per_kwh")}
 
     def restore_battery_checkpoint(self, state):
         if state["nominal_capacity_kwh"] != self.ev_config.capacity_kwh or not np.isclose(
@@ -332,6 +338,8 @@ class BidirectionalEV(Equipment):
                 state.get("discharge_efficiency", self.options.discharge_efficiency) != self.options.discharge_efficiency or \
                 state.get("soc_depletion_reference_capacity_kwh") != self.options.soc_depletion_reference_capacity_kwh:
             raise ValueError("EV checkpoint battery initialization does not match configuration")
+        if state.get("trip_demand_model", "auto") != self.options.trip_demand_model:
+            raise ValueError("EV checkpoint trip demand model does not match configuration")
         soc = float(state["soc"])
         ledger = RainflowLedger.restore(self.battery, state["ledger"])
         if not np.isfinite(soc) or not 0 <= soc <= 1 or not np.isclose(soc, ledger.residue[-1]):

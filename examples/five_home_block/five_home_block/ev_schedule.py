@@ -270,7 +270,13 @@ def _audi_vehicle_schedule(data, ev, config):
     candidates = data.loc[(data.local >= lower) & (data.local <= upper) & data.is_home.eq(1)
                           & data.local.dt.dayofweek.eq(start.dayofweek)
                           & data.local.dt.hour.eq(start.hour) & data.local.dt.minute.eq(start.minute)]
-    candidates = candidates.iloc[len(candidates)//4:len(candidates) - len(candidates)//4]
+    if o.source_start is not None:
+        requested = pd.Timestamp(o.source_start)
+        candidates = candidates.loc[candidates.local.eq(requested)]
+        if candidates.empty:
+            raise ValueError(f"Requested Audi source_start {requested} is not an eligible home interval")
+    else:
+        candidates = candidates.iloc[len(candidates)//4:len(candidates) - len(candidates)//4]
     rows, source_soc_replacements = [], {}
     away_start = None
     for i, row in enumerate(data.itertuples()):
@@ -288,7 +294,7 @@ def _audi_vehicle_schedule(data, ev, config):
                 for field in ("arrival_net_soc_depletion_pp", "arrival_inferred_soc_depletion_pp"):
                     if field in arrivals:
                         item[field] = arrivals[field].sum(min_count=1)
-                if o.missing_soc_depletion_policy == "inferred":
+                if o.missing_soc_depletion_policy == "inferred" and o.trip_demand_model != "distance":
                     # Resolve each source arrival before summing a home-to-home
                     # bout; summing observed values first can hide partial gaps.
                     # The raw source remains unchanged and the count travels

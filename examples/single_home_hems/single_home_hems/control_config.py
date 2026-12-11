@@ -23,9 +23,11 @@ PHYSICAL = {"consumption_kwh_per_km", "charge_efficiency", "discharge_efficiency
             "calibration_end_of_life_soh", "initial_soh",
             "battery_residual_value_per_kwh", "reference_cycle_depth", "reference_mean_soc",
             "rainflow_exponent", "reference_cycle_count", "soc_stress_coefficient"}
-PHYSICAL_OPTIONAL = {"battery_model", "standby_vehicle_kw", "soc_depletion_reference_capacity_kwh"}
+PHYSICAL_OPTIONAL = {"battery_model", "trip_demand_model", "standby_vehicle_kw", "soc_depletion_reference_capacity_kwh",
+                     "sei_alpha", "sei_beta"}
 MOBILITY = {"source", "source_file", "source_vehicle", "seed", "history_days"}
-MOBILITY_OPTIONAL = {"missing_soc_depletion_policy", "return_delay_minutes", "return_delay_collision_policy"}
+MOBILITY_OPTIONAL = {"missing_soc_depletion_policy", "return_delay_minutes", "return_delay_collision_policy",
+                     "source_start"}
 EV_CONTROL = {f.name for f in fields(EVOptions)} - PHYSICAL - PHYSICAL_OPTIONAL - MOBILITY - MOBILITY_OPTIONAL - {
     "forecast_margin_hours", "health_min_soc", "health_max_soc", "health_low_weight", "health_high_weight", "trip_weight",
     "target_soc_min", "target_soc_max", "target_soc_low_weight", "target_soc_high_weight"}

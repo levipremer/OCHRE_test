@@ -174,14 +174,15 @@ def build_joint_ev_scenario_problem(
     return problem, combined
 
 
-def solve_rainflow(controller, problem, plan, options, deadline):
+def solve_rainflow(controller, problem, plan, options, deadline, timestamp):
     """Multicut outer approximation with independent per-path aging certification.
 
     Feasible exact objectives bound the joint problem above; the joint master
     bound is below. One configured budget covers every path and master iteration.
     Never update observed history with a forecast scenario.
     """
-    from .ev import _rainflow_path_cost_gradient, master_lower_bound
+    from .ev import (_rainflow_path_cost_gradient, master_lower_bound,
+                     rainflow_outer_gap_tolerance)
     o = controller.options
     paths = plan["scenario_plans"]
     history = list(controller.soc_history)
@@ -197,12 +198,12 @@ def solve_rainflow(controller, problem, plan, options, deadline):
                                   cp.Constant(np.zeros(len(p["horizon"].dt))))
                              for p in paths]
     lower, upper = -np.inf, np.inf
-    best, best_values, best_soc, best_cost = None, None, None, None
+    best, best_values, best_soc, best_cost, best_mode = None, None, None, None, None
     best_shortfall = None
     iterations, cuts, elapsed, backend = 0, 0, 0.0, 0.0
     backend_known, converged, timed_out = False, False, False
     absolute = o.rainflow_absolute_tolerance
-    tolerance = o.mip_relative_gap if o.formulation == "milp" else o.rainflow_relative_tolerance
+    tolerance = rainflow_outer_gap_tolerance(o, 1)
     errors = np.full(len(paths), np.inf)
     limits = np.full(len(paths), np.nan)
     last_error = None
@@ -259,10 +260,31 @@ def solve_rainflow(controller, problem, plan, options, deadline):
             best_values = {v.id: np.array(v.value, copy=True) for v in master.variables()}
             for p, cost in zip(paths, costs):
                 best_values[p["rainflow_theta"].id] = np.asarray(cost)
+            command = plan.get("shared_first_command")
+            if command is not None and o.formulation == "milp":
+                charge, discharge = (float(v.value) > .5 for v in command)
+                best_mode = int(charge)-int(discharge)
         if np.isfinite(lower) and lower > upper+absolute+1e-7*max(1, abs(upper)):
             raise RuntimeError("Rainflow lower bound exceeds exact feasible objective")
         errors, limits = accuracy(best_soc, best_shortfall, best_cost)
+        tolerance = rainflow_outer_gap_tolerance(o, iterations)
         certified = max(0., upper-lower) <= absolute+tolerance*max(abs(upper), absolute)
+        gap = max(0., upper-lower)
+        controller.rainflow_iteration_history.append(dict(
+            timestamp=timestamp, iteration=iterations, scenario_count=len(paths),
+            cuts_before_iteration=cuts, master_lower_bound=lower,
+            exact_upper_bound=upper, absolute_gap=gap,
+            relative_gap=gap/max(abs(upper), absolute, 1e-12),
+            objective_gap_tolerance=tolerance, objective_certified=certified,
+            approximation_error_usd=float(np.max(errors)),
+            approximation_tolerance_usd=float(np.max(limits)),
+            model_certified=bool(np.all(errors <= limits)),
+            candidate_exact_objective=objective,
+            incumbent_degradation_cost_usd=float(np.mean(best_cost)),
+            incumbent_first_mode=best_mode,
+            cumulative_solve_call_seconds=elapsed,
+            cumulative_backend_solve_seconds=(backend if backend_known else None),
+        ))
         if certified and np.all(errors <= limits):
             converged = True
             break
@@ -282,19 +304,38 @@ def solve_rainflow(controller, problem, plan, options, deadline):
             variable.save_value(best_values[variable.id])
         errors, limits = accuracy(best_soc, best_shortfall, best_cost)
     finite = np.isfinite(upper) and np.isfinite(lower)
+    relative_gap = (max(0., upper-lower)/max(abs(upper), absolute, 1e-12)
+                    if finite else np.inf)
+    model_certified = bool(np.all(errors <= limits))
+    final_timed_out = bool(timed_out or time.perf_counter() >= deadline)
+    adaptive_timeout_accepted = bool(
+        o.rainflow_adaptive_gap and not converged and final_timed_out and finite
+        and relative_gap <= .05 and model_certified)
+    if adaptive_timeout_accepted:
+        converged = True
+    acceptance_reason = (
+        "adaptive_timeout_5pct" if adaptive_timeout_accepted else
+        "adaptive_iteration_cap_5pct" if converged and o.rainflow_adaptive_gap and iterations >= o.rainflow_max_iterations else
+        "adaptive_staged_gap" if converged and o.rainflow_adaptive_gap else
+        "strict_gap" if converged else None)
     info = dict(getattr(problem, "hems_diagnostic", {}))
     info.update(rainflow_iterations=iterations, rainflow_cuts=cuts,
         rainflow_upper_bound=upper, rainflow_lower_bound=lower,
-        rainflow_relative_gap=max(0., upper-lower)/max(abs(upper), absolute, 1e-12) if finite else np.inf,
+        rainflow_relative_gap=relative_gap,
         rainflow_absolute_gap=max(0., upper-lower) if finite else np.inf,
-        rainflow_converged=converged, rainflow_model_certified=bool(np.all(errors <= limits)),
+        rainflow_converged=converged, rainflow_model_certified=model_certified,
         rainflow_approximation_error_usd=float(np.max(errors)),
         rainflow_scenario_errors_usd=errors.tolist(), rainflow_scenario_tolerances_usd=limits.tolist(),
         historical_rainflow_cost_usd=float(np.mean(historical)), exact_objective=upper,
         solve_call_seconds=elapsed, backend_solve_seconds=backend if backend_known else None,
-        timed_out=bool(timed_out or time.perf_counter() >= deadline), limit_reached=not converged,
+        timed_out=final_timed_out, limit_reached=not converged,
         limit_seconds=o.solver_time_limit_seconds, fallback=not converged,
-        accepted_incumbent=bool(converged and problem.status == cp.USER_LIMIT),
-        outer_status="rainflow_converged" if converged else (last_error or "rainflow_not_converged"))
+        accepted_incumbent=bool(converged),
+        rainflow_adaptive_gap=bool(o.rainflow_adaptive_gap),
+        rainflow_accepted_gap_tolerance=(.05 if adaptive_timeout_accepted else tolerance),
+        rainflow_acceptance_reason=acceptance_reason,
+        outer_status=("rainflow_converged" if converged and not o.rainflow_adaptive_gap
+                      else "rainflow_"+acceptance_reason if converged
+                      else (last_error or "rainflow_not_converged")))
     problem.hems_diagnostic = info
     return problem, converged

@@ -12,6 +12,8 @@ class EVOptions:
     discharge_efficiency: float
     max_discharge_kw: float
     battery_model: str = "fixed_efficiency"
+    # auto preserves legacy selection; distance decouples driving from SOC replay.
+    trip_demand_model: str = "auto"
     standby_vehicle_kw: float = 0.0
     # Optional source-vehicle capacity: supplied signed SOC records represent
     # fixed trip kWh on this pack, independently of the simulated pack's SOH.
@@ -34,9 +36,11 @@ class EVOptions:
     rainflow_relative_tolerance: float = 0.001
     rainflow_absolute_tolerance: float = 1e-6
     rainflow_max_iterations: int = 100
+    rainflow_adaptive_gap: bool = False
     battery_replacement_cost_per_kwh: float = 119
     battery_residual_value_per_kwh: float = 0
     initial_soh: float = 1.0  # Python callers; unified documents require explicit value.
+    capacity_fade_model: str = "early_life"
     calibration_end_of_life_soh: float = 0.8
     end_of_life_soh: float = 0.7
     reference_cycle_depth: float = 0.8
@@ -44,6 +48,8 @@ class EVOptions:
     reference_cycle_count: float = 3000
     rainflow_exponent: float = 2.03
     soc_stress_coefficient: float = 1.04
+    sei_alpha: float = 0.0575
+    sei_beta: float = 121.0
     controller: str = "baseline"
     v2h: bool = False
     formulation: str = "convex"
@@ -81,6 +87,7 @@ class EVOptions:
     source: str = "nhts"
     source_file: str | None = None
     source_vehicle: str | None = None
+    source_start: str | None = None
     seed: int = 0
     history_days: float = 0
     forecast_margin_hours: float = 12
@@ -114,6 +121,14 @@ class EVOptions:
                 raise ValueError(f"EV {name} must be a boolean")
         if type(self.seed) is not int or self.seed < 0:
             raise ValueError("EV seed must be a nonnegative integer")
+        if self.source_start is not None:
+            try:
+                import pandas as pd
+                source_start = pd.Timestamp(self.source_start)
+            except (TypeError, ValueError) as error:
+                raise ValueError("EV source_start must be a valid timestamp") from error
+            if source_start.tzinfo is not None or source_start != source_start.floor("15min"):
+                raise ValueError("EV source_start must be a naive 15-minute timestamp")
         if type(self.return_delay_minutes) is not int or self.return_delay_minutes < 0:
             raise ValueError("EV return_delay_minutes must be a nonnegative whole minute integer")
         if not isinstance(self.solver_options, dict):
@@ -158,6 +173,10 @@ class EVOptions:
         if self.battery_model not in {"fixed_efficiency", "power_loss"}:
             raise ValueError("EV battery_model must be fixed_efficiency or power_loss")
         reference = self.soc_depletion_reference_capacity_kwh
+        if self.trip_demand_model not in {"auto", "distance"}:
+            raise ValueError("EV trip_demand_model must be auto or distance")
+        if self.trip_demand_model == "distance" and reference is not None:
+            raise ValueError("Distance trip demand cannot use an SOC reference capacity")
         if reference is not None:
             if (isinstance(reference, bool) or not isinstance(reference, (int, float))
                     or not math.isfinite(reference) or reference <= 0):
@@ -187,6 +206,10 @@ class EVOptions:
             raise ValueError("Dynamic rainflow requires soc_stress_coefficient <= 2*sqrt(beta*(beta-1))")
         if not math.isfinite(self.reference_cycle_count) or self.reference_cycle_count <= 0:
             raise ValueError("reference_cycle_count must be finite and positive")
+        if not math.isfinite(self.sei_alpha) or not 0 < self.sei_alpha < 1:
+            raise ValueError("sei_alpha must be in (0,1)")
+        if not math.isfinite(self.sei_beta) or self.sei_beta <= 0:
+            raise ValueError("sei_beta must be finite and positive")
         if not 0 <= self.battery_residual_value_per_kwh <= self.battery_replacement_cost_per_kwh:
             raise ValueError("Battery residual value must be between zero and replacement cost")
         if type(self.rainflow_max_iterations) is not int or self.rainflow_max_iterations <= 0:
@@ -210,6 +233,7 @@ class EVOptions:
                    "projection": {"nearest", "threshold"}, "source": {"nhts", "audi"},
                    "return_delay_collision_policy": {"error", "cap_before_next_departure"},
                    "missing_soc_depletion_policy": {"error", "inferred"},
+                   "capacity_fade_model": {"early_life", "linear"},
                    "degradation_method": {"none", "rainflow", "rainflow_multicut", "linear_throughput"}}
         for name, values in choices.items():
             if getattr(self, name) not in values:
@@ -233,7 +257,7 @@ class EVOptions:
 
     def soc_depletion_capacity_kwh(self, current_capacity_kwh):
         """Capacity for signed source-SOC conversion, separate from SOC dynamics."""
-        if self.battery_model != "power_loss":
+        if self.battery_model != "power_loss" or self.trip_demand_model == "distance":
             return None
         return (current_capacity_kwh if self.soc_depletion_reference_capacity_kwh is None
                 else self.soc_depletion_reference_capacity_kwh)

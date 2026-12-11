@@ -48,7 +48,8 @@ class NMCProfile:
     def from_csv(cls, path: str | Path = DEFAULT_PROFILE) -> NMCProfile:
         path = Path(path)
         raw = path.read_bytes()
-        digest = hashlib.sha256(raw).hexdigest()
+        # Git may check text out as CRLF on Windows; verify canonical LF bytes.
+        digest = hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
         if digest != PROFILE_SHA256:
             raise ValueError(f"Unexpected NMC profile SHA256: {digest}")
         with path.open(newline="") as f:

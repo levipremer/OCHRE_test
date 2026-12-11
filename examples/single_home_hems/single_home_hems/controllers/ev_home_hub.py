@@ -89,8 +89,8 @@ class EVHomeHubController(EVScenarioController):
         progress_callback: Callable[[Mapping[str, Any]], None] | None = None,
     ):
         super().__init__(ev)
-        if self.options.formulation != "milp" or not self.options.v2h:
-            raise ValueError("EV Home Hub control requires a bidirectional EV MILP")
+        if self.options.formulation not in {"milp", "convex"} or not self.options.v2h:
+            raise ValueError("EV Home Hub control requires a bidirectional EV optimization")
         if solver_backend not in {"cvxpy", "sparse_native_v1"}:
             raise ValueError("Unknown EV Home Hub solver backend")
         if solver_backend != "cvxpy" and self.options.solver != "GUROBI":
@@ -103,11 +103,9 @@ class EVHomeHubController(EVScenarioController):
         self._solver_problem: cp.Problem | None = None
         self._solver_history_length = 0
         if self.options.control_minutes != 15 or (
-            not one_shot and self.horizon != pd.Timedelta(hours=8)
-            and not (peak_arrival_comfort_enabled and self.horizon == pd.Timedelta(hours=20))
+            not one_shot and self.horizon not in (pd.Timedelta(hours=8), pd.Timedelta(hours=20))
         ):
-            raise ValueError("EV Home Hub control requires 15-minute decisions and an eight-hour horizon, "
-                             "or the selected 20-hour observed-peak-comfort variant")
+            raise ValueError("EV Home Hub control requires 15-minute decisions and an 8- or 20-hour horizon")
         if self.horizon <= pd.Timedelta(0) or self.horizon % INTERVAL:
             raise ValueError("EV Home Hub horizon must contain positive complete 15-minute intervals")
         if rate_structure not in {"legacy", WINTER_TOU, WINTER_TOU_DEMAND, WINTER_TOU_DEMAND_CPP, MISO_RTP_DOE}:
@@ -461,8 +459,9 @@ class EVHomeHubController(EVScenarioController):
             else:
                 terms["doe_grid_violation"] = cp.Constant(0.0)
         combined = cp.Problem(cp.Minimize(sum(terms.values())), constraints)
-        if not combined.is_dcp() or not combined.is_mixed_integer():
-            raise ValueError("EV Home Hub scenario formulation must be a DCP-compliant MILP")
+        expected_integer = self.options.formulation == "milp"
+        if not combined.is_dcp() or combined.is_mixed_integer() != expected_integer:
+            raise ValueError(f"EV Home Hub scenario formulation must be a DCP-compliant {self.options.formulation}")
         plan.update(objective_terms=terms,
                     modeled_home_peak_kw=peak_kw if self.peak_limit_kw is None else None,
                     modeled_home_peak_exceedance_kw=peak_kw if self.peak_limit_kw is not None else None,
@@ -768,8 +767,13 @@ class EVHomeHubController(EVScenarioController):
                         daily_fields[key] = plan[key]
                     self.plans[-1].update(daily_fields)
                 for saved, path in zip(self.plans[-1]["scenarios"], plan["scenario_plans"]):
-                    saved["charge_mode"] = np.asarray(path["charge_mode"].value > .5, dtype=int).tolist()
-                    saved["discharge_mode"] = np.asarray(path["discharge_mode"].value > .5, dtype=int).tolist()
+                    if self.options.formulation == "milp":
+                        saved["charge_mode"] = np.asarray(path["charge_mode"].value > .5, dtype=int).tolist()
+                        saved["discharge_mode"] = np.asarray(path["discharge_mode"].value > .5, dtype=int).tolist()
+                    else:
+                        chemical = np.asarray(path["chemical"].value, dtype=float)
+                        saved["charge_mode"] = np.asarray(chemical > 1e-6, dtype=int).tolist()
+                        saved["discharge_mode"] = np.asarray(chemical < -1e-6, dtype=int).tolist()
                     saved.update(predicted_trip_energy_fields(path))
                 if self.one_shot:
                     path = plan["scenario_plans"][0]

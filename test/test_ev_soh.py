@@ -62,7 +62,8 @@ class DynamicHealthTests(unittest.TestCase):
         ev = vehicle(initial_soh=.85, reference_cycle_count=30, enable_degradation=False)
         plant = f.plant(ev, trips=[(2, 3, 1)])
         self.assertAlmostEqual(plant.capacity, 8.5)
-        self.assertAlmostEqual(plant.damage, .75)
+        self.assertAlmostEqual(plant.damage,
+            plant.battery.linear_aging_for_loss(.15)/plant.battery.calibration_fade)
         for power in (4, -2, 0, 4, 0):
             plant.prepare_boundary(plant.current_time)
             boundary_damage = plant.damage
@@ -121,12 +122,12 @@ class DynamicHealthTests(unittest.TestCase):
         self.assertAlmostEqual(row.reference_degradation_cost_usd,
             scored[f"{name} Reference Degradation Cost ($)"].sum())
         self.assertAlmostEqual(row.initial_soh, raw[f"{name} End SOH (-)"].iloc[2])
-        path = np.r_[ev.initial_soc_fraction, raw[f"{name} End SOC (-)"].iloc[:7]]
         b = plant.battery
-        expected = b.costs(path)["reference_degradation_cost_usd"]-b.costs(path[:4])["reference_degradation_cost_usd"]
+        expected = b.capacity_loss_price*(raw[f"{name} End SOH (-)"].iloc[2]
+                                          - raw[f"{name} End SOH (-)"].iloc[6])
         self.assertAlmostEqual(row.reference_degradation_cost_usd, expected)
         self.assertLess(row.reference_degradation_cost_usd, raw[f"{name} Reference Degradation Cost ($)"].sum())
-        self.assertAlmostEqual(row.soh_loss, b.calibration_fade*row.damage_increment)
+        self.assertAlmostEqual(row.soh_loss, expected/b.capacity_loss_price)
 
     def test_mpc_freezes_measured_capacity_and_refreshes_next_solve(self):
         for kind, solver in (("convex", "CLARABEL"), ("milp", "SCIPY")):
@@ -171,11 +172,20 @@ class DynamicHealthTests(unittest.TestCase):
         self.assertAlmostEqual(c.discharge_history(m.start-pd.Timedelta(hours=2), m.start, normalized=True), .2)
         self.assertAlmostEqual(c.discharge_history(m.start-pd.Timedelta(hours=1.5), m.start, normalized=True), .15)
 
-    def test_physical_exhaustion_raises_not_negative_capacity(self):
+    def test_early_life_fade_remains_positive_and_never_creates_capacity(self):
         f = fixtures.EVPlantTests()
         plant = f.plant(vehicle(initial_soh=.00001, reference_cycle_count=1))
-        with self.assertRaisesRegex(RuntimeError, "physical capacity exhausted"):
-            f.step(plant, -1)
+        before = plant.soh
+        f.step(plant, -1)
+        self.assertGreater(plant.soh, 0)
+        self.assertLessEqual(plant.soh, before)
+
+    def test_matthews_early_life_transform(self):
+        b = BatteryDegradation(10, vehicle().hems)
+        f_linear = .02
+        expected = 1-.0575*np.exp(-121*f_linear)-(1-.0575)*np.exp(-f_linear)
+        self.assertAlmostEqual(b.early_life_loss(f_linear), expected)
+        self.assertAlmostEqual(b.linear_aging_for_loss(expected), f_linear)
 
 
 if __name__ == "__main__":

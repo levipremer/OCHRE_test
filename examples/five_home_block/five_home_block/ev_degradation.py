@@ -2,8 +2,8 @@
 
 OCP model: Shi et al., A Convex Cycle-based Degradation Model (2017),
 depth-only power stress. Reference: Mathews et al. (2020), NMC power-law
-depth stress and signed mean-SOC stress, with additive fade retained by request.
-This is NOT the paper's nonlinear early-life SEI accumulation model.
+depth stress and signed mean-SOC stress, transformed by the nonlinear
+early-life SEI accumulation model for realized capacity loss.
 No pay-for-performance control model is used. Full cycles count 1; residue
 half cycles count 1/2. Costs are dollars, independent of optimizer weights.
 """
@@ -61,7 +61,50 @@ class BatteryDegradation:
 
     @property
     def calibration_fade(self):
+        """Linear-aging scale used to form Matthews' accumulated input f."""
         return 1-self.options.calibration_end_of_life_soh
+
+    def early_life_loss(self, linear_aging):
+        """Matthews new-battery loss L(f); f is accumulated linear aging."""
+        f = np.asarray(linear_aging, dtype=float)
+        if np.any(~np.isfinite(f)) or np.any(f < 0):
+            raise ValueError("Linear battery aging must be finite and nonnegative")
+        a, b = self.options.sei_alpha, self.options.sei_beta
+        value = 1-a*np.exp(-b*f)-(1-a)*np.exp(-f)
+        return float(value) if value.ndim == 0 else value
+
+    def capacity_loss(self, linear_aging):
+        """Realized capacity loss for the selected plant fade model."""
+        value = np.asarray(linear_aging, dtype=float)
+        if np.any(~np.isfinite(value)) or np.any(value < 0):
+            raise ValueError("Linear battery aging must be finite and nonnegative")
+        if self.options.capacity_fade_model == "linear":
+            return float(value) if value.ndim == 0 else value
+        return self.early_life_loss(value)
+
+    def linear_aging_for_loss(self, loss):
+        """Invert monotone L(f), including initialization at specified SOH."""
+        if not np.isfinite(loss) or not 0 <= loss < 1:
+            raise ValueError("Capacity loss must be finite and in [0,1)")
+        if loss == 0:
+            return 0.0
+        if self.options.capacity_fade_model == "linear":
+            return float(loss)
+        low, high = 0.0, 1.0
+        while self.early_life_loss(high) < loss:
+            high *= 2
+        for _ in range(80):
+            middle = (low+high)/2
+            if self.early_life_loss(middle) < loss:
+                low = middle
+            else:
+                high = middle
+        return (low+high)/2
+
+    @property
+    def capacity_loss_price(self):
+        """Pack depreciation per unit of realized capacity loss."""
+        return self.depreciable_usd/(1-self.options.end_of_life_soh)
 
     @property
     def allowed_damage(self):

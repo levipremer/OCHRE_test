@@ -536,6 +536,20 @@ def _rainflow_path_cost_gradient(battery, history, h, soc, capacity_kwh,
     return total, state_gradient, shortfall_gradient
 
 
+def rainflow_outer_gap_tolerance(options, iteration):
+    """Configured outer optimality tolerance for one cut iteration."""
+    if not options.rainflow_adaptive_gap:
+        return (options.mip_relative_gap if options.formulation == "milp"
+                else options.rainflow_relative_tolerance)
+    if iteration <= 20:
+        return .01
+    if iteration <= 50:
+        return .02
+    if iteration < options.rainflow_max_iterations:
+        return .03
+    return .05
+
+
 def _same_control_interval(constraints, q, h):
     """Mobility integration boundaries do not create extra decision opportunities."""
     shared, first = [], []
@@ -612,11 +626,11 @@ def build_ev_problem(c, timestamp, initial_soc, forecast, *, trip_timing="arriva
     if o.formulation == "convex":
         p = cp.Variable(n, name="p_chemical")
         constraints += [p <= o.charge_efficiency*c.ev.charger_power_kw*h.z,
-                        p >= -h.discharge_min*h.z/o.discharge_efficiency]
+                        p >= -h.discharge_mean*h.z/o.discharge_efficiency]
         _same_control_interval(constraints, p, h)
         # Only bidirectional blocks require a convex piecewise AC expression.
         ac_blocks = [cp.maximum(p[j]/o.charge_efficiency, o.discharge_efficiency*p[j])
-                       if h.z[j] and h.discharge_min[j] > 0 and o.charge_efficiency*o.discharge_efficiency < 1
+                       if h.z[j] and h.discharge_mean[j] > 0 and o.charge_efficiency*o.discharge_efficiency < 1
                        else p[j]/o.charge_efficiency
                        for j in range(n)]
         P = cp.hstack(ac_blocks)
@@ -737,6 +751,7 @@ class EVMPCController:
         self.current_soh = self.options.initial_soh
         self.current_capacity = ev.capacity_kwh*self.current_soh
         self.solve_history, self.plans, self.action_history = [], [], []
+        self.rainflow_iteration_history = []
         self.starts, self.ends = {1: [], -1: []}, {1: [], -1: []}
         self.last_change = {1: None, -1: None}
         self.discharge_samples = []  # (start, end, battery-side V2H kWh, capacity at action)
@@ -977,7 +992,7 @@ class EVMPCController:
         override = bool(self.previous_mode and self.previous_mode not in candidates)
         return mode, candidates[mode], override
 
-    def _solve_rainflow(self, problem, plan, options, deadline):
+    def _solve_rainflow(self, problem, plan, options, deadline, timestamp):
         """Supporting-cut outer approximation of the EXACT convex rainflow cost.
 
         Each feasible SOC and trip shortfall gives an exact upper bound. Each
@@ -986,7 +1001,7 @@ class EVMPCController:
         """
         if "scenario_plans" in plan:
             from .ev_scenario import solve_rainflow
-            return solve_rainflow(self, problem, plan, options, deadline)
+            return solve_rainflow(self, problem, plan, options, deadline, timestamp)
         o = self.options
         x, theta, battery = plan["state"], plan["rainflow_theta"], plan["battery"]
         shortfall = plan.get("trip_shortfall_kwh",
@@ -1007,7 +1022,7 @@ class EVMPCController:
         elapsed_calls, backend_seconds = 0.0, 0.0
         backend_known, converged, timed_out = False, False, False
         approximation_error, last_error = np.nan, None
-        tolerance = o.mip_relative_gap if o.formulation == "milp" else o.rainflow_relative_tolerance
+        tolerance = rainflow_outer_gap_tolerance(o, 1)
         absolute = o.rainflow_absolute_tolerance
         for _ in range(o.rainflow_max_iterations):
             remaining = deadline-time.perf_counter()
@@ -1060,7 +1075,23 @@ class EVMPCController:
                                    for cost, g, soc, eg, eps in cut_planes]])
             approximation_error = max(0.0, best_incremental-envelope)
             model_tolerance = absolute+o.rainflow_relative_tolerance*abs(best_incremental)
+            tolerance = rainflow_outer_gap_tolerance(o, iterations)
             objective_certified = gap <= absolute+tolerance*max(abs(upper), absolute)
+            self.rainflow_iteration_history.append(dict(
+                timestamp=timestamp, iteration=iterations, scenario_count=1,
+                cuts_before_iteration=cuts, master_lower_bound=lower,
+                exact_upper_bound=upper, absolute_gap=gap,
+                relative_gap=gap/max(abs(upper), absolute, 1e-12),
+                objective_gap_tolerance=tolerance,
+                objective_certified=objective_certified,
+                approximation_error_usd=approximation_error,
+                approximation_tolerance_usd=model_tolerance,
+                model_certified=approximation_error <= model_tolerance,
+                candidate_exact_objective=trial_objective,
+                incumbent_degradation_cost_usd=best_incremental,
+                cumulative_solve_call_seconds=elapsed_calls,
+                cumulative_backend_solve_seconds=(backend_seconds if backend_known else None),
+            ))
             if objective_certified and approximation_error <= model_tolerance:
                 converged = True
                 break
@@ -1089,6 +1120,18 @@ class EVMPCController:
             approximation_error = max(0.0, best_incremental-envelope)
         finite_bounds = np.isfinite(upper) and np.isfinite(lower)
         relative_gap = max(0.0, upper-lower)/max(abs(upper), absolute, 1e-12) if finite_bounds else np.inf
+        model_certified = bool(best_incremental is not None and
+            approximation_error <= absolute+o.rainflow_relative_tolerance*abs(best_incremental))
+        adaptive_timeout_accepted = bool(
+            o.rainflow_adaptive_gap and not converged and timed_out and finite_bounds
+            and relative_gap <= .05 and model_certified)
+        if adaptive_timeout_accepted:
+            converged = True
+        acceptance_reason = (
+            "adaptive_timeout_5pct" if adaptive_timeout_accepted else
+            "adaptive_iteration_cap_5pct" if converged and o.rainflow_adaptive_gap and iterations >= o.rainflow_max_iterations else
+            "adaptive_staged_gap" if converged and o.rainflow_adaptive_gap else
+            "strict_gap" if converged else None)
         info = getattr(problem, "hems_diagnostic", {})
         info.update(rainflow_iterations=iterations, rainflow_cuts=cuts,
             rainflow_upper_bound=upper, rainflow_lower_bound=lower,
@@ -1096,15 +1139,19 @@ class EVMPCController:
             rainflow_approximation_error_usd=approximation_error,
             rainflow_model_tolerance_usd=(absolute+o.rainflow_relative_tolerance*abs(best_incremental)
                                           if best_incremental is not None else np.nan),
-            rainflow_model_certified=bool(best_incremental is not None and
-                approximation_error <= absolute+o.rainflow_relative_tolerance*abs(best_incremental)),
+            rainflow_model_certified=model_certified,
             rainflow_absolute_gap=max(0.0, upper-lower) if finite_bounds else np.inf,
             historical_rainflow_cost_usd=historical_cost, exact_objective=upper,
             solve_call_seconds=elapsed_calls, backend_solve_seconds=backend_seconds if backend_known else None,
             timed_out=bool(timed_out), limit_reached=bool(not converged),
             limit_seconds=o.solver_time_limit_seconds, fallback=not converged,
-            accepted_incumbent=bool(converged and problem.status == cp.USER_LIMIT),
-            outer_status="rainflow_converged" if converged else (last_error or "rainflow_not_converged"))
+            accepted_incumbent=bool(converged),
+            rainflow_adaptive_gap=bool(o.rainflow_adaptive_gap),
+            rainflow_accepted_gap_tolerance=(.05 if adaptive_timeout_accepted else tolerance),
+            rainflow_acceptance_reason=acceptance_reason,
+            outer_status=("rainflow_converged" if converged and not o.rainflow_adaptive_gap
+                          else "rainflow_"+acceptance_reason if converged
+                          else (last_error or "rainflow_not_converged")))
         problem.hems_diagnostic = info
         return problem, converged
 
@@ -1131,7 +1178,8 @@ class EVMPCController:
             solving = time.perf_counter()
             try:
                 if plan["rainflow_theta"] is not None:
-                    problem, successful = self._solve_rainflow(problem, plan, options, deadline)
+                    problem, successful = self._solve_rainflow(
+                        problem, plan, options, deadline, timestamp)
                 else:
                     remaining = deadline - time.perf_counter()
                     if remaining > 0:
